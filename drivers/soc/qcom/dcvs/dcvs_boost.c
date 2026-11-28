@@ -25,15 +25,13 @@ static const enum dcvs_hw_type boost_hw_list[] = {
 #define BOOSTER_NAME	"dcvs_boost"
 
 static DECLARE_BITMAP(registered_hw, NUM_DCVS_HW_TYPES);
-static DECLARE_BITMAP(active_hw, NUM_DCVS_HW_TYPES);
-static DECLARE_BITMAP(active_max_hw, NUM_DCVS_HW_TYPES);
+static u32 applied_khz[NUM_DCVS_HW_TYPES];
+static DECLARE_BITMAP(uncertain_hw, NUM_DCVS_HW_TYPES);
 static DEFINE_MUTEX(boost_lock);
 
 static DEFINE_SPINLOCK(pending_lock);
-static DECLARE_BITMAP(pending_hw, NUM_DCVS_HW_TYPES);
-static DECLARE_BITMAP(pending_max_hw, NUM_DCVS_HW_TYPES);
-
-static ktime_t boost_expires;
+static ktime_t boost_kick_expires;
+static ktime_t boost_max_expires;
 static bool boost_ready;
 static struct hrtimer boost_timer;
 static struct work_struct boost_disable_work;
@@ -89,185 +87,113 @@ static int clamp_to_hw_bounds(enum dcvs_hw_type hw, u32 *khz)
 	return 0;
 }
 
-static int apply_votes(const unsigned long *mask, bool clear)
+/* Caller holds pending_lock. Arm the earliest live deadline. */
+static void boost_arm_locked(ktime_t now)
 {
-	struct dcvs_freq votes[NUM_DCVS_HW_TYPES] = { };
-	u32 update_mask = 0;
-	int i, ret = 0;
+	ktime_t next = 0;
 
-	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++) {
-		enum dcvs_hw_type hw = boost_hw_list[i];
-		u32 khz = clear ? 0 : preset_for_hw(hw);
-		int rc;
-
-		if (!test_bit(hw, mask))
-			continue;
-
-		rc = ensure_voter_registered(hw);
-		if (rc)
-			continue;
-
-		if (!clear && khz) {
-			rc = clamp_to_hw_bounds(hw, &khz);
-			if (rc)
-				continue;
-		}
-
-		votes[hw].hw_type = hw;
-		votes[hw].ib = khz;
-		votes[hw].ab = 0;
-		update_mask |= BIT(hw);
-	}
-
-	if (!update_mask)
-		return 0;
-
-	ret = qcom_dcvs_update_votes(BOOSTER_NAME, votes, update_mask, DCVS_SLOW_PATH);
-	return ret;
+	if (ktime_after(boost_max_expires, now))
+		next = boost_max_expires;
+	if (ktime_after(boost_kick_expires, now) &&
+	    (!next || ktime_before(boost_kick_expires, next)))
+		next = boost_kick_expires;
+	if (next)
+		hrtimer_start(&boost_timer, next, HRTIMER_MODE_ABS);
 }
 
-static int apply_votes_max(const unsigned long *mask, bool clear)
+/* Caller holds boost_lock. Update one voter per hardware domain. */
+static void boost_update_hw(enum dcvs_hw_type hw, bool kick, bool max)
 {
 	struct dcvs_freq votes[NUM_DCVS_HW_TYPES] = { };
-	u32 update_mask = 0;
-	int i, ret = 0;
+	u32 khz = 0, min_khz = 0;
+	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++) {
-		enum dcvs_hw_type hw = boost_hw_list[i];
-		u32 min_khz = 0, max_khz = 0;
-		u32 khz;
-		int rc;
-
-		if (!test_bit(hw, mask))
-			continue;
-
-		rc = ensure_voter_registered(hw);
-		if (rc)
-			continue;
-
-		if (clear) {
-			khz = 0;
-		} else {
-			rc = qcom_dcvs_hw_minmax_get(hw, &min_khz, &max_khz);
-			if (rc)
-				continue;
-
-			khz = max_khz;
+	if (max) {
+		ret = qcom_dcvs_hw_minmax_get(hw, &min_khz, &khz);
+		if (ret)
+			goto error;
+	} else if (kick) {
+		khz = preset_for_hw(hw);
+		if (khz) {
+			ret = clamp_to_hw_bounds(hw, &khz);
+			if (ret)
+				goto error;
 		}
-
-		votes[hw].hw_type = hw;
-		votes[hw].ib = khz;
-		votes[hw].ab = 0;
-		update_mask |= BIT(hw);
 	}
 
-	if (!update_mask)
-		return 0;
+	if (khz == applied_khz[hw] && !test_bit(hw, uncertain_hw))
+		return;
 
-	ret = qcom_dcvs_update_votes(BOOSTER_NAME, votes, update_mask, DCVS_SLOW_PATH);
-	return ret;
+	ret = ensure_voter_registered(hw);
+	if (ret)
+		goto error;
+
+	votes[hw].hw_type = hw;
+	votes[hw].ib = khz;
+	ret = qcom_dcvs_update_votes(BOOSTER_NAME, votes, BIT(hw),
+				    DCVS_SLOW_PATH);
+	if (ret) {
+		set_bit(hw, uncertain_hw);
+		goto error;
+	}
+	applied_khz[hw] = khz;
+	clear_bit(hw, uncertain_hw);
+	return;
+
+error:
+	pr_warn_ratelimited("vote update failed: hw=%d ret=%d\n", hw, ret);
 }
 
 static void dcvs_boost_worker(struct work_struct *work)
 {
 	unsigned long flags;
-	unsigned long en_mask[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
-	unsigned long en_max[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
-	bool expired;
-
-	spin_lock_irqsave(&pending_lock, flags);
-	if (ktime_before(ktime_get(), boost_expires)) {
-		bitmap_copy(en_mask, pending_hw, NUM_DCVS_HW_TYPES);
-		bitmap_copy(en_max, pending_max_hw, NUM_DCVS_HW_TYPES);
-	}
-
-	bitmap_zero(pending_hw, NUM_DCVS_HW_TYPES);
-	bitmap_zero(pending_max_hw, NUM_DCVS_HW_TYPES);
-	spin_unlock_irqrestore(&pending_lock, flags);
-
-	if (!bitmap_empty(en_mask, NUM_DCVS_HW_TYPES) || !bitmap_empty(en_max, NUM_DCVS_HW_TYPES)) {
-		mutex_lock(&boost_lock);
-		if (!bitmap_empty(en_mask, NUM_DCVS_HW_TYPES)) {
-			bitmap_or(active_hw, active_hw, en_mask, NUM_DCVS_HW_TYPES);
-			(void)apply_votes(en_mask, false);
-		}
-		if (!bitmap_empty(en_max, NUM_DCVS_HW_TYPES)) {
-			bitmap_or(active_max_hw, active_max_hw, en_max, NUM_DCVS_HW_TYPES);
-			(void)apply_votes_max(en_max, false);
-		}
-		mutex_unlock(&boost_lock);
-	}
+	ktime_t now;
+	bool kick, max;
+	int i;
 
 	mutex_lock(&boost_lock);
 	spin_lock_irqsave(&pending_lock, flags);
-	expired = !ktime_before(ktime_get(), boost_expires);
+	now = ktime_get();
+	kick = boost_ready && ktime_after(boost_kick_expires, now);
+	max = boost_ready && ktime_after(boost_max_expires, now);
+	if (boost_ready)
+		boost_arm_locked(now);
 	spin_unlock_irqrestore(&pending_lock, flags);
-	if (!expired) {
-		mutex_unlock(&boost_lock);
-		return;
-	}
 
-	if (!bitmap_empty(active_hw, NUM_DCVS_HW_TYPES))
-		(void)apply_votes(active_hw, true);
-
-	if (!bitmap_empty(active_max_hw, NUM_DCVS_HW_TYPES))
-		(void)apply_votes_max(active_max_hw, true);
-
-	bitmap_zero(active_hw, NUM_DCVS_HW_TYPES);
-	bitmap_zero(active_max_hw, NUM_DCVS_HW_TYPES);
+	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++)
+		boost_update_hw(boost_hw_list[i], kick, max);
 	mutex_unlock(&boost_lock);
 }
 
-static void dcvs_boost_request(unsigned int duration_ms,
-			       unsigned long *pending, const unsigned long *mask)
+static void dcvs_boost_request(unsigned int duration_ms, ktime_t *deadline)
 {
 	unsigned long flags;
-	ktime_t expires;
+	ktime_t now, expires;
 
-	if (!duration_ms || bitmap_empty(mask, NUM_DCVS_HW_TYPES))
+	if (!duration_ms)
 		return;
 
 	spin_lock_irqsave(&pending_lock, flags);
-	if (!boost_ready) {
-		spin_unlock_irqrestore(&pending_lock, flags);
-		return;
+	if (boost_ready) {
+		now = ktime_get();
+		expires = ktime_add_ms(now, duration_ms);
+		if (ktime_after(expires, *deadline))
+			*deadline = expires;
+		boost_arm_locked(now);
+		queue_work(system_unbound_wq, &boost_disable_work);
 	}
-
-	expires = ktime_add_ms(ktime_get(), duration_ms);
-	bitmap_or(pending, pending, mask, NUM_DCVS_HW_TYPES);
-	if (ktime_after(expires, boost_expires)) {
-		boost_expires = expires;
-		hrtimer_start(&boost_timer, expires, HRTIMER_MODE_ABS);
-	}
-	queue_work(system_unbound_wq, &boost_disable_work);
 	spin_unlock_irqrestore(&pending_lock, flags);
 }
 
 void qcom_dcvs_bus_boost_kick(unsigned int duration_ms)
 {
-	unsigned long mask[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++) {
-		enum dcvs_hw_type hw = boost_hw_list[i];
-
-		if (preset_for_hw(hw))
-			__set_bit(hw, mask);
-	}
-
-	dcvs_boost_request(duration_ms, pending_hw, mask);
+	dcvs_boost_request(duration_ms, &boost_kick_expires);
 }
 EXPORT_SYMBOL_GPL(qcom_dcvs_bus_boost_kick);
 
 void qcom_dcvs_bus_boost_kick_max(unsigned int duration_ms)
 {
-	unsigned long mask[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++)
-		__set_bit(boost_hw_list[i], mask);
-
-	dcvs_boost_request(duration_ms, pending_max_hw, mask);
+	dcvs_boost_request(duration_ms, &boost_max_expires);
 }
 EXPORT_SYMBOL_GPL(qcom_dcvs_bus_boost_kick_max);
 
@@ -279,8 +205,6 @@ static int __init dcvs_boost_init(void)
 	hrtimer_init(&boost_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
 	boost_timer.function = boost_timer_fn;
 	BUILD_BUG_ON(NUM_DCVS_HW_TYPES > 32);
-	bitmap_zero(pending_hw, NUM_DCVS_HW_TYPES);
-	bitmap_zero(pending_max_hw, NUM_DCVS_HW_TYPES);
 	spin_lock_irqsave(&pending_lock, flags);
 	boost_ready = true;
 	spin_unlock_irqrestore(&pending_lock, flags);
@@ -291,22 +215,19 @@ static int __init dcvs_boost_init(void)
 static void __exit dcvs_boost_exit(void)
 {
 	unsigned long flags;
+	int i;
 
 	spin_lock_irqsave(&pending_lock, flags);
 	boost_ready = false;
-	boost_expires = 0;
+	boost_kick_expires = 0;
+	boost_max_expires = 0;
 	spin_unlock_irqrestore(&pending_lock, flags);
 	hrtimer_cancel(&boost_timer);
 	cancel_work_sync(&boost_disable_work);
 
 	mutex_lock(&boost_lock);
-	if (!bitmap_empty(active_hw, NUM_DCVS_HW_TYPES))
-		(void)apply_votes(active_hw, true);
-
-	if (!bitmap_empty(active_max_hw, NUM_DCVS_HW_TYPES))
-		(void)apply_votes_max(active_max_hw, true);
-	bitmap_zero(active_hw, NUM_DCVS_HW_TYPES);
-	bitmap_zero(active_max_hw, NUM_DCVS_HW_TYPES);
+	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++)
+		boost_update_hw(boost_hw_list[i], false, false);
 	mutex_unlock(&boost_lock);
 }
 
