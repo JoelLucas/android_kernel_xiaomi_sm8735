@@ -4,9 +4,8 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <linux/jiffies.h>
+#include <linux/hrtimer.h>
 #include <linux/workqueue.h>
-#include <linux/atomic.h>
 #include <linux/mutex.h>
 #include <linux/bitops.h>
 #include <linux/bitmap.h>
@@ -34,12 +33,15 @@ static DEFINE_SPINLOCK(pending_lock);
 static DECLARE_BITMAP(pending_hw, NUM_DCVS_HW_TYPES);
 static DECLARE_BITMAP(pending_max_hw, NUM_DCVS_HW_TYPES);
 
-static atomic_long_t boost_expires = ATOMIC_LONG_INIT(0);
-static struct delayed_work boost_disable_work;
+static ktime_t boost_expires;
+static bool boost_ready;
+static struct hrtimer boost_timer;
+static struct work_struct boost_disable_work;
 
-static inline bool boost_window_expired(unsigned long now, unsigned long exp)
+static enum hrtimer_restart boost_timer_fn(struct hrtimer *timer)
 {
-	return time_after_eq(now, exp);
+	queue_work(system_unbound_wq, &boost_disable_work);
+	return HRTIMER_NORESTART;
 }
 
 static inline u32 preset_for_hw(enum dcvs_hw_type hw)
@@ -171,16 +173,13 @@ static void dcvs_boost_worker(struct work_struct *work)
 	unsigned long flags;
 	unsigned long en_mask[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
 	unsigned long en_max[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
-	unsigned long now = jiffies;
-	unsigned long exp = atomic_long_read(&boost_expires);
-	unsigned long delay;
+	bool expired;
 
 	spin_lock_irqsave(&pending_lock, flags);
-	if (!bitmap_empty(pending_hw, NUM_DCVS_HW_TYPES))
+	if (ktime_before(ktime_get(), boost_expires)) {
 		bitmap_copy(en_mask, pending_hw, NUM_DCVS_HW_TYPES);
-
-	if (!bitmap_empty(pending_max_hw, NUM_DCVS_HW_TYPES))
 		bitmap_copy(en_max, pending_max_hw, NUM_DCVS_HW_TYPES);
+	}
 
 	bitmap_zero(pending_hw, NUM_DCVS_HW_TYPES);
 	bitmap_zero(pending_max_hw, NUM_DCVS_HW_TYPES);
@@ -199,15 +198,15 @@ static void dcvs_boost_worker(struct work_struct *work)
 		mutex_unlock(&boost_lock);
 	}
 
-	now = jiffies;
-	exp = atomic_long_read(&boost_expires);
-	if (!boost_window_expired(now, exp)) {
-		delay = time_after(exp, now) ? exp - now : 0;
-		mod_delayed_work(system_unbound_wq, &boost_disable_work, delay);
+	mutex_lock(&boost_lock);
+	spin_lock_irqsave(&pending_lock, flags);
+	expired = !ktime_before(ktime_get(), boost_expires);
+	spin_unlock_irqrestore(&pending_lock, flags);
+	if (!expired) {
+		mutex_unlock(&boost_lock);
 		return;
 	}
 
-	mutex_lock(&boost_lock);
 	if (!bitmap_empty(active_hw, NUM_DCVS_HW_TYPES))
 		(void)apply_votes(active_hw, true);
 
@@ -219,85 +218,86 @@ static void dcvs_boost_worker(struct work_struct *work)
 	mutex_unlock(&boost_lock);
 }
 
+static void dcvs_boost_request(unsigned int duration_ms,
+			       unsigned long *pending, const unsigned long *mask)
+{
+	unsigned long flags;
+	ktime_t expires;
+
+	if (!duration_ms || bitmap_empty(mask, NUM_DCVS_HW_TYPES))
+		return;
+
+	spin_lock_irqsave(&pending_lock, flags);
+	if (!boost_ready) {
+		spin_unlock_irqrestore(&pending_lock, flags);
+		return;
+	}
+
+	expires = ktime_add_ms(ktime_get(), duration_ms);
+	bitmap_or(pending, pending, mask, NUM_DCVS_HW_TYPES);
+	if (ktime_after(expires, boost_expires)) {
+		boost_expires = expires;
+		hrtimer_start(&boost_timer, expires, HRTIMER_MODE_ABS);
+	}
+	queue_work(system_unbound_wq, &boost_disable_work);
+	spin_unlock_irqrestore(&pending_lock, flags);
+}
+
 void qcom_dcvs_bus_boost_kick(unsigned int duration_ms)
 {
-	unsigned long now = jiffies;
-	unsigned long new_exp = now + msecs_to_jiffies(duration_ms);
-	unsigned long old = atomic_long_read(&boost_expires);
 	unsigned long mask[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++) {
 		enum dcvs_hw_type hw = boost_hw_list[i];
+
 		if (preset_for_hw(hw))
 			__set_bit(hw, mask);
 	}
 
-	if (bitmap_empty(mask, NUM_DCVS_HW_TYPES))
-		return;
-
-	for (;;) {
-		if (time_after(old, new_exp))
-			break;
-
-		if (atomic_long_try_cmpxchg(&boost_expires, &old, new_exp))
-			break;
-	}
-
-	{
-		unsigned long flags;
-		spin_lock_irqsave(&pending_lock, flags);
-		bitmap_or(pending_hw, pending_hw, mask, NUM_DCVS_HW_TYPES);
-		spin_unlock_irqrestore(&pending_lock, flags);
-	}
-
-	mod_delayed_work(system_unbound_wq, &boost_disable_work, 0);
+	dcvs_boost_request(duration_ms, pending_hw, mask);
 }
 EXPORT_SYMBOL_GPL(qcom_dcvs_bus_boost_kick);
 
 void qcom_dcvs_bus_boost_kick_max(unsigned int duration_ms)
 {
-	unsigned long now = jiffies;
-	unsigned long new_exp = now + msecs_to_jiffies(duration_ms);
-	unsigned long old = atomic_long_read(&boost_expires);
 	unsigned long mask[BITS_TO_LONGS(NUM_DCVS_HW_TYPES)] = { 0 };
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(boost_hw_list); i++)
 		__set_bit(boost_hw_list[i], mask);
 
-	for (;;) {
-		if (time_after(old, new_exp))
-			break;
-
-		if (atomic_long_try_cmpxchg(&boost_expires, &old, new_exp))
-			break;
-	}
-
-	{
-		unsigned long flags;
-		spin_lock_irqsave(&pending_lock, flags);
-		bitmap_or(pending_max_hw, pending_max_hw, mask, NUM_DCVS_HW_TYPES);
-		spin_unlock_irqrestore(&pending_lock, flags);
-	}
-
-	mod_delayed_work(system_unbound_wq, &boost_disable_work, 0);
+	dcvs_boost_request(duration_ms, pending_max_hw, mask);
 }
 EXPORT_SYMBOL_GPL(qcom_dcvs_bus_boost_kick_max);
 
 static int __init dcvs_boost_init(void)
 {
-	INIT_DELAYED_WORK(&boost_disable_work, dcvs_boost_worker);
+	unsigned long flags;
+
+	INIT_WORK(&boost_disable_work, dcvs_boost_worker);
+	hrtimer_init(&boost_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	boost_timer.function = boost_timer_fn;
 	BUILD_BUG_ON(NUM_DCVS_HW_TYPES > 32);
 	bitmap_zero(pending_hw, NUM_DCVS_HW_TYPES);
 	bitmap_zero(pending_max_hw, NUM_DCVS_HW_TYPES);
+	spin_lock_irqsave(&pending_lock, flags);
+	boost_ready = true;
+	spin_unlock_irqrestore(&pending_lock, flags);
 	pr_info("initialized\n");
 	return 0;
 }
 
 static void __exit dcvs_boost_exit(void)
 {
-	cancel_delayed_work_sync(&boost_disable_work);
+	unsigned long flags;
+
+	spin_lock_irqsave(&pending_lock, flags);
+	boost_ready = false;
+	boost_expires = 0;
+	spin_unlock_irqrestore(&pending_lock, flags);
+	hrtimer_cancel(&boost_timer);
+	cancel_work_sync(&boost_disable_work);
 
 	mutex_lock(&boost_lock);
 	if (!bitmap_empty(active_hw, NUM_DCVS_HW_TYPES))
