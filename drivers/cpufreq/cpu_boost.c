@@ -9,8 +9,7 @@
 #include <linux/threads.h>
 #include <linux/bitops.h>
 #include <linux/bitmap.h>
-#include <linux/jiffies.h>
-#include <linux/atomic.h>
+#include <linux/hrtimer.h>
 #include <linux/minmax.h>
 #include <linux/cpu_boost.h>
 #include <linux/spinlock.h>
@@ -25,15 +24,18 @@ static DEFINE_SPINLOCK(pending_lock);
 static DECLARE_BITMAP(pending_max_enable, NR_CPUS);
 static DECLARE_BITMAP(pending_kick_enable, NR_CPUS);
 
-static atomic_long_t boost_expires = ATOMIC_LONG_INIT(0);
-
-static struct delayed_work boost_disable_work;
+/* Deadline and pending requests are protected by pending_lock. */
+static ktime_t boost_expires;
+static bool boost_ready;
+static struct hrtimer boost_timer;
+static struct work_struct boost_disable_work;
 
 static struct notifier_block boost_policy_nb;
 
-static inline bool boost_window_expired(unsigned long now, unsigned long exp)
+static enum hrtimer_restart boost_timer_fn(struct hrtimer *timer)
 {
-	return time_after_eq(now, exp);
+	queue_work(system_unbound_wq, &boost_disable_work);
+	return HRTIMER_NORESTART;
 }
 
 static inline s32 kick_khz_for_cpu(int cpu)
@@ -50,9 +52,7 @@ static inline s32 kick_khz_for_cpu(int cpu)
 
 static void cpu_boost_worker(struct work_struct *work)
 {
-	unsigned long now = jiffies;
-	unsigned long exp = atomic_long_read(&boost_expires);
-	unsigned long delay;
+	bool expired;
 	unsigned long flags;
 	DECLARE_BITMAP(en_max, NR_CPUS);
 	DECLARE_BITMAP(en_kick, NR_CPUS);
@@ -64,11 +64,12 @@ static void cpu_boost_worker(struct work_struct *work)
 	bitmap_zero(en_kick, NR_CPUS);
 
 	spin_lock_irqsave(&pending_lock, flags);
-	if (!bitmap_empty(pending_max_enable, NR_CPUS))
+	if (ktime_before(ktime_get(), boost_expires)) {
 		bitmap_copy(en_max, pending_max_enable, NR_CPUS);
-
-	if (!bitmap_empty(pending_kick_enable, NR_CPUS))
 		bitmap_copy(en_kick, pending_kick_enable, NR_CPUS);
+	}
+	/* Drop requests whose deadline passed before the worker ran. */
+	/* Pending requests arriving later queue another worker run. */
 
 	bitmap_zero(pending_max_enable, NR_CPUS);
 	bitmap_zero(pending_kick_enable, NR_CPUS);
@@ -118,12 +119,11 @@ static void cpu_boost_worker(struct work_struct *work)
 		cpufreq_cpu_put(policy);
 	}
 
-	now = jiffies;
-	exp = atomic_long_read(&boost_expires);
-	if (!boost_window_expired(now, exp)) {
-		delay = time_after(exp, now) ? exp - now : 0;
+	spin_lock_irqsave(&pending_lock, flags);
+	expired = !ktime_before(ktime_get(), boost_expires);
+	spin_unlock_irqrestore(&pending_lock, flags);
+	if (!expired) {
 		cpus_read_unlock();
-		mod_delayed_work(system_unbound_wq, &boost_disable_work, delay);
 		return;
 	}
 
@@ -145,49 +145,38 @@ static void cpu_boost_worker(struct work_struct *work)
 	cpus_read_unlock();
 }
 
-void cpu_boost_max(unsigned int duration_ms)
+static void cpu_boost_request(unsigned int duration_ms, unsigned long *pending)
 {
-	unsigned long now = jiffies;
-	unsigned long new_exp = now + msecs_to_jiffies(duration_ms);
-	unsigned long old = atomic_long_read(&boost_expires);
 	unsigned long flags;
+	ktime_t expires;
 
-	for (;;) {
-		if (time_after(old, new_exp))
-			break;
-
-		if (atomic_long_try_cmpxchg(&boost_expires, &old, new_exp))
-			break;
-	}
+	if (!duration_ms)
+		return;
 
 	spin_lock_irqsave(&pending_lock, flags);
-	bitmap_fill(pending_max_enable, NR_CPUS);
+	if (!boost_ready) {
+		spin_unlock_irqrestore(&pending_lock, flags);
+		return;
+	}
+	expires = ktime_add_ms(ktime_get(), duration_ms);
+	if (ktime_after(expires, boost_expires)) {
+		boost_expires = expires;
+		hrtimer_start(&boost_timer, expires, HRTIMER_MODE_ABS);
+	}
+	bitmap_fill(pending, NR_CPUS);
+	queue_work(system_unbound_wq, &boost_disable_work);
 	spin_unlock_irqrestore(&pending_lock, flags);
+}
 
-	mod_delayed_work(system_unbound_wq, &boost_disable_work, 0);
+void cpu_boost_max(unsigned int duration_ms)
+{
+	cpu_boost_request(duration_ms, pending_max_enable);
 }
 EXPORT_SYMBOL_GPL(cpu_boost_max);
 
 void cpu_boost_kick(unsigned int duration_ms)
 {
-	unsigned long now = jiffies;
-	unsigned long new_exp = now + msecs_to_jiffies(duration_ms);
-	unsigned long old = atomic_long_read(&boost_expires);
-	unsigned long flags;
-
-	for (;;) {
-		if (time_after(old, new_exp))
-			break;
-
-		if (atomic_long_try_cmpxchg(&boost_expires, &old, new_exp))
-			break;
-	}
-
-	spin_lock_irqsave(&pending_lock, flags);
-	bitmap_fill(pending_kick_enable, NR_CPUS);
-	spin_unlock_irqrestore(&pending_lock, flags);
-
-	mod_delayed_work(system_unbound_wq, &boost_disable_work, 0);
+	cpu_boost_request(duration_ms, pending_kick_enable);
 }
 EXPORT_SYMBOL_GPL(cpu_boost_kick);
 
@@ -217,9 +206,19 @@ static int boost_policy_notifier(struct notifier_block *nb,
 
 static int __init cpu_boost_init(void)
 {
-	INIT_DELAYED_WORK(&boost_disable_work, cpu_boost_worker);
+	unsigned long flags;
+	int ret;
+
+	INIT_WORK(&boost_disable_work, cpu_boost_worker);
+	hrtimer_init(&boost_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	boost_timer.function = boost_timer_fn;
 	boost_policy_nb.notifier_call = boost_policy_notifier;
-	cpufreq_register_notifier(&boost_policy_nb, CPUFREQ_POLICY_NOTIFIER);
+	ret = cpufreq_register_notifier(&boost_policy_nb, CPUFREQ_POLICY_NOTIFIER);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&pending_lock, flags);
+	boost_ready = true;
+	spin_unlock_irqrestore(&pending_lock, flags);
 	pr_info("cpu_boost driver initialized\n");
 	return 0;
 }
