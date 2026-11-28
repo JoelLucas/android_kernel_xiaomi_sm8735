@@ -33,7 +33,7 @@ static struct notifier_block boost_policy_nb;
 
 static inline bool boost_window_expired(unsigned long now, unsigned long exp)
 {
-	return time_after(now, exp);
+	return time_after_eq(now, exp);
 }
 
 static inline s32 kick_khz_for_cpu(int cpu)

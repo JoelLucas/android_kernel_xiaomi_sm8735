@@ -39,7 +39,7 @@ static struct delayed_work boost_disable_work;
 
 static inline bool boost_window_expired(unsigned long now, unsigned long exp)
 {
-	return time_after(now, exp);
+	return time_after_eq(now, exp);
 }
 
 static inline u32 preset_for_hw(enum dcvs_hw_type hw)
