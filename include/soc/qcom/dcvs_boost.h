@@ -14,4 +14,3 @@ static inline void qcom_dcvs_bus_boost_kick_max(unsigned int duration_ms)
 }
 #endif /* CONFIG_QCOM_DCVS_BOOST */
 #endif /* __SOC_QCOM_DCVS_BOOST_H__ */
-
