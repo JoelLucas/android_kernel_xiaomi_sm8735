@@ -297,6 +297,8 @@ static int __init dcvs_boost_init(void)
 
 static void __exit dcvs_boost_exit(void)
 {
+	cancel_delayed_work_sync(&boost_disable_work);
+
 	mutex_lock(&boost_lock);
 	if (!bitmap_empty(active_hw, NUM_DCVS_HW_TYPES))
 		(void)apply_votes(active_hw, true);
@@ -306,7 +308,6 @@ static void __exit dcvs_boost_exit(void)
 	bitmap_zero(active_hw, NUM_DCVS_HW_TYPES);
 	bitmap_zero(active_max_hw, NUM_DCVS_HW_TYPES);
 	mutex_unlock(&boost_lock);
-	cancel_delayed_work_sync(&boost_disable_work);
 }
 
 module_init(dcvs_boost_init);
