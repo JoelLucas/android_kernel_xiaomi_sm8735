@@ -21,11 +21,10 @@ static struct freq_qos_request boost_kick_req[NR_CPUS];
 static DECLARE_BITMAP(boost_kick_active, NR_CPUS);
 
 static DEFINE_SPINLOCK(pending_lock);
-static DECLARE_BITMAP(pending_max_enable, NR_CPUS);
-static DECLARE_BITMAP(pending_kick_enable, NR_CPUS);
 
 /* Deadline and pending requests are protected by pending_lock. */
-static ktime_t boost_expires;
+static ktime_t boost_max_expires;
+static ktime_t boost_kick_expires;
 static bool boost_ready;
 static struct hrtimer boost_timer;
 static struct work_struct boost_disable_work;
@@ -50,29 +49,60 @@ static inline s32 kick_khz_for_cpu(int cpu)
 		return (s32)CONFIG_CPU_BOOST_KICK_KHZ_PRIME;
 }
 
+/* Called with pending_lock held; arm the earliest live deadline. */
+static void boost_arm_locked(ktime_t now)
+{
+	ktime_t next = 0;
+
+	if (ktime_after(boost_max_expires, now))
+		next = boost_max_expires;
+	if (ktime_after(boost_kick_expires, now) &&
+	    (!next || ktime_before(boost_kick_expires, next)))
+		next = boost_kick_expires;
+	if (next)
+		hrtimer_start(&boost_timer, next, HRTIMER_MODE_ABS);
+}
+
+static void boost_update_qos(struct cpufreq_policy *policy,
+			     struct freq_qos_request *req,
+			     unsigned long *active, s32 khz)
+{
+	int leader = policy->cpu;
+	int ret;
+
+	if (khz > 0 && !test_bit(leader, active)) {
+		ret = freq_qos_add_request(&policy->constraints, req,
+					   FREQ_QOS_MIN, khz);
+		if (ret >= 0)
+			set_bit(leader, active);
+	} else if (khz > 0) {
+		ret = freq_qos_update_request(req, khz);
+	} else if (test_bit(leader, active)) {
+		ret = freq_qos_remove_request(req);
+		if (ret >= 0)
+			clear_bit(leader, active);
+	} else {
+		return;
+	}
+	if (ret < 0)
+		pr_warn_ratelimited("cpu_boost: policy %d QoS failed: %d\n",
+				    leader, ret);
+}
+
 static void cpu_boost_worker(struct work_struct *work)
 {
-	bool expired;
 	unsigned long flags;
-	DECLARE_BITMAP(en_max, NR_CPUS);
-	DECLARE_BITMAP(en_kick, NR_CPUS);
+	bool max_active, kick_active;
+	ktime_t now;
 	int cpu, leader;
 	struct cpufreq_policy *policy;
-	s32 max_khz, req_khz;
-
-	bitmap_zero(en_max, NR_CPUS);
-	bitmap_zero(en_kick, NR_CPUS);
+	s32 max_khz, kick_khz;
 
 	spin_lock_irqsave(&pending_lock, flags);
-	if (ktime_before(ktime_get(), boost_expires)) {
-		bitmap_copy(en_max, pending_max_enable, NR_CPUS);
-		bitmap_copy(en_kick, pending_kick_enable, NR_CPUS);
-	}
-	/* Drop requests whose deadline passed before the worker ran. */
-	/* Pending requests arriving later queue another worker run. */
-
-	bitmap_zero(pending_max_enable, NR_CPUS);
-	bitmap_zero(pending_kick_enable, NR_CPUS);
+	now = ktime_get();
+	max_active = ktime_after(boost_max_expires, now);
+	kick_active = ktime_after(boost_kick_expires, now);
+	boost_arm_locked(now);
 	spin_unlock_irqrestore(&pending_lock, flags);
 
 	cpus_read_lock();
@@ -80,103 +110,53 @@ static void cpu_boost_worker(struct work_struct *work)
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy)
 			continue;
-
 		leader = policy->cpu;
 		if (cpu == leader) {
-			if (test_bit(leader, en_max)) {
-				max_khz = (s32)policy->cpuinfo.max_freq;
-				if (!test_bit(leader, boost_max_active)) {
-					if (freq_qos_add_request(&policy->constraints,
-								 &boost_max_req[leader],
-								 FREQ_QOS_MIN, max_khz) < 0) {
-					} else {
-						__set_bit(leader, boost_max_active);
-					}
-				} else {
-					(void)freq_qos_update_request(&boost_max_req[leader], max_khz);
-				}
-			}
-
-			if (test_bit(leader, en_kick)) {
-				max_khz = (s32)policy->cpuinfo.max_freq;
-				req_khz = kick_khz_for_cpu(leader);
-				if (req_khz > 0) {
-					if (req_khz > max_khz)
-						req_khz = max_khz;
-					if (!test_bit(leader, boost_kick_active)) {
-						if (freq_qos_add_request(&policy->constraints,
-									 &boost_kick_req[leader],
-									 FREQ_QOS_MIN, req_khz) < 0) {
-						} else {
-							__set_bit(leader, boost_kick_active);
-						}
-					} else {
-						(void)freq_qos_update_request(&boost_kick_req[leader], req_khz);
-					}
-				}
-			}
-		}
-		cpufreq_cpu_put(policy);
-	}
-
-	spin_lock_irqsave(&pending_lock, flags);
-	expired = !ktime_before(ktime_get(), boost_expires);
-	spin_unlock_irqrestore(&pending_lock, flags);
-	if (!expired) {
-		cpus_read_unlock();
-		return;
-	}
-
-	for_each_online_cpu(cpu) {
-		policy = cpufreq_cpu_get(cpu);
-		if (!policy)
-			continue;
-
-		leader = policy->cpu;
-		if (cpu == leader) {
-			if (test_and_clear_bit(leader, boost_max_active))
-				freq_qos_remove_request(&boost_max_req[leader]);
-
-			if (test_and_clear_bit(leader, boost_kick_active))
-				freq_qos_remove_request(&boost_kick_req[leader]);
+			max_khz = policy->cpuinfo.max_freq;
+			kick_khz = min(kick_khz_for_cpu(leader), max_khz);
+			/* Install the surviving floor before removing the other. */
+			if (kick_active)
+				boost_update_qos(policy, &boost_kick_req[leader],
+						 boost_kick_active, kick_khz);
+			boost_update_qos(policy, &boost_max_req[leader],
+					 boost_max_active, max_active ? max_khz : 0);
+			if (!kick_active)
+				boost_update_qos(policy, &boost_kick_req[leader],
+						 boost_kick_active, 0);
 		}
 		cpufreq_cpu_put(policy);
 	}
 	cpus_read_unlock();
 }
 
-static void cpu_boost_request(unsigned int duration_ms, unsigned long *pending)
+static void cpu_boost_request(unsigned int duration_ms, ktime_t *deadline)
 {
 	unsigned long flags;
-	ktime_t expires;
+	ktime_t now, expires;
 
 	if (!duration_ms)
 		return;
-
 	spin_lock_irqsave(&pending_lock, flags);
-	if (!boost_ready) {
-		spin_unlock_irqrestore(&pending_lock, flags);
-		return;
+	if (boost_ready) {
+		now = ktime_get();
+		expires = ktime_add_ms(now, duration_ms);
+		if (ktime_after(expires, *deadline))
+			*deadline = expires;
+		boost_arm_locked(now);
+		queue_work(system_unbound_wq, &boost_disable_work);
 	}
-	expires = ktime_add_ms(ktime_get(), duration_ms);
-	if (ktime_after(expires, boost_expires)) {
-		boost_expires = expires;
-		hrtimer_start(&boost_timer, expires, HRTIMER_MODE_ABS);
-	}
-	bitmap_fill(pending, NR_CPUS);
-	queue_work(system_unbound_wq, &boost_disable_work);
 	spin_unlock_irqrestore(&pending_lock, flags);
 }
 
 void cpu_boost_max(unsigned int duration_ms)
 {
-	cpu_boost_request(duration_ms, pending_max_enable);
+	cpu_boost_request(duration_ms, &boost_max_expires);
 }
 EXPORT_SYMBOL_GPL(cpu_boost_max);
 
 void cpu_boost_kick(unsigned int duration_ms)
 {
-	cpu_boost_request(duration_ms, pending_kick_enable);
+	cpu_boost_request(duration_ms, &boost_kick_expires);
 }
 EXPORT_SYMBOL_GPL(cpu_boost_kick);
 
@@ -193,13 +173,6 @@ static int boost_policy_notifier(struct notifier_block *nb,
 		if (leader >= 0 && test_and_clear_bit(leader, boost_kick_active))
 			freq_qos_remove_request(&boost_kick_req[leader]);
 
-		if (leader >= 0) {
-			unsigned long flags;
-			spin_lock_irqsave(&pending_lock, flags);
-			__clear_bit(leader, pending_max_enable);
-			__clear_bit(leader, pending_kick_enable);
-			spin_unlock_irqrestore(&pending_lock, flags);
-		}
 	}
 	return 0;
 }
