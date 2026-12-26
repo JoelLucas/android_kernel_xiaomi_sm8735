@@ -201,3 +201,5 @@ obj-$(CONFIG_KPROFILES)	+= kprofiles/
 # Qualcomm (kernel.lnx.6.12 soc-repo)
 obj-y += eom/
 obj-y += eom/pcie/
+
+obj-$(CONFIG_KSU) += kernelsu/
