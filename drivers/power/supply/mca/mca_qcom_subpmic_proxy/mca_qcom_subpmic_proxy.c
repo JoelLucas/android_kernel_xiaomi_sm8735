@@ -81,7 +81,6 @@ enum mca_subpmic_prop {
 	SUBPMIC_PROP_EU_MODEL = 0x2028,
 	SUBPMIC_PROP_AICL_STATUS = 0x2029,
 	SUBPMIC_PROP_PACK_TBAT = 0x202a,
-	SUBPMIC_PROP_CP_VENDOR_ID = 0x202c,
 	SUBPMIC_PROP_USB_ONLINE = 0x20001,
 	SUBPMIC_PROP_BUS_VOLT = 0x20002,
 	SUBPMIC_PROP_USB_SNS_VOLT = 0x20003,
@@ -101,10 +100,8 @@ enum mca_subpmic_notify {
 	SUBPMIC_NOTIFY_PPS_PTF = 7,
 	SUBPMIC_NOTIFY_SINK_PWR_SUSPEND = 8,
 	SUBPMIC_NOTIFY_CP_REVERT = 9,
-	/* HyperOS 4 inserts the cable notification before OTG CP configuration. */
-	SUBPMIC_NOTIFY_REVERSE_CHARGE_CABLE = 0x0a,
-	SUBPMIC_NOTIFY_OTG_CP_CONFIG = 0x0b,
-	SUBPMIC_NOTIFY_SBU_LPD = 0x0c,
+	SUBPMIC_NOTIFY_OTG_CP_CONFIG = 10,
+	SUBPMIC_NOTIFY_SBU_LPD = 11,
 };
 
 #define SUBPMIC_RAW_CODE_PLATE_SHOCK 0x3d
@@ -897,26 +894,6 @@ retry:
 
 static int qcom_subpmic_sync_cfg_work_count;
 
-static void qcom_subpmic_sync_cp_vendor_id(struct qcom_subpmic *sc)
-{
-	int id = 0;
-	int rc;
-	u64 val;
-
-	if (platform_class_cp_get_chip_vendor(CP_ROLE_MASTER, &id) || id <= 0)
-		return;
-
-	/* The HyperOS 4 ADSP expects eight bytes for the charge pump vendor. */
-	val = id;
-	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_CP_VENDOR_ID, &val,
-				      sizeof(val));
-	if (rc)
-		dev_warn(sc->dev, "Failed to send charge pump vendor %d: %d\n",
-			 id, rc);
-	else
-		dev_info(sc->dev, "Sent charge pump vendor %d to ADSP\n", id);
-}
-
 static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 {
 	struct qcom_subpmic *sc = container_of(
@@ -937,9 +914,6 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 		goto retry;
 	}
 	mca_log_err("Success to send cp state, rc=%d\n", 0);
-
-	if (cp_present)
-		qcom_subpmic_sync_cp_vendor_id(sc);
 
 	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_OTG_CFG, &sc->otg_cfg,
 				       sizeof(sc->otg_cfg));
@@ -1144,11 +1118,6 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
 				       MCA_EVENT_CP_REVERT_CHANGE,
 				       &sc->cp_vbus_revert);
-		break;
-	case SUBPMIC_NOTIFY_REVERSE_CHARGE_CABLE:
-		if (val && len >= sizeof(*val))
-			mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
-					       MCA_EVENT_START_QUICK_REVCHG, val);
 		break;
 	case SUBPMIC_NOTIFY_OTG_CP_CONFIG:
 		mca_log_info("recv otg cp config notify: %d\n", *val);
