@@ -50,6 +50,15 @@
 
 #include "util.h"
 
+/* The two GKI reserve slots must form one correctly aligned list_head. */
+static_assert(offsetof(struct list_head, next) == 0);
+static_assert(offsetof(struct task_struct, sysvshm_prev) ==
+	      offsetof(struct task_struct, sysvshm_next) +
+	      offsetof(struct list_head, prev));
+static_assert(sizeof(struct list_head) == 2 * sizeof(struct list_head *));
+static_assert(offsetof(struct task_struct, sysvshm_next) %
+	      __alignof__(struct list_head) == 0);
+
 struct shmid_kernel /* private to the kernel */
 {
 	struct kern_ipc_perm	shm_perm;
@@ -450,12 +459,12 @@ void exit_shm(struct task_struct *task)
 
 		task_lock(task);
 
-		if (list_empty(&task->sysvshm.shm_clist)) {
+		if (list_empty(task_shm_clist(task))) {
 			task_unlock(task);
 			break;
 		}
 
-		shp = list_first_entry(&task->sysvshm.shm_clist, struct shmid_kernel,
+		shp = list_first_entry(task_shm_clist(task), struct shmid_kernel,
 				shm_clist);
 
 		/*
@@ -784,7 +793,7 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
 	shp->ns = ns;
 
 	task_lock(current);
-	list_add(&shp->shm_clist, &current->sysvshm.shm_clist);
+	list_add(&shp->shm_clist, task_shm_clist(current));
 	task_unlock(current);
 
 	/*
