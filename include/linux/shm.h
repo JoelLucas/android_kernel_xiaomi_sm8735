@@ -17,12 +17,7 @@ struct sysv_shm {
 long do_shmat(int shmid, char __user *shmaddr, int shmflg, unsigned long *addr,
 	      unsigned long shmlba);
 void exit_shm(struct task_struct *task);
-/*
- * The GKI task_struct stores the list head in two separately versioned
- * kABI slots. ipc/shm.c checks that these pointer fields remain contiguous.
- */
-#define task_shm_clist(task) ((struct list_head *)&(task)->sysvshm_next)
-#define shm_init_task(task) INIT_LIST_HEAD(task_shm_clist(task))
+#define shm_init_task(task) INIT_LIST_HEAD(&(task)->sysvshm.shm_clist)
 #else
 struct sysv_shm {
 	/* empty */
